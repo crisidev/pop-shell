@@ -38,6 +38,8 @@ export class PanelHint {
             [panel, panel.connect('style-changed', update)],
             [box, box.connect('notify::allocation', update)],
             [box, box.connect('notify::visible', update)],
+            // Slides (greeter, fullscreen) move the bar without reallocating it.
+            [box, box.connect('notify::translation-y', update)],
             [Main.sessionMode, Main.sessionMode.connect('updated', update)],
             [Main.overview, Main.overview.connect('showing', update)],
             [Main.overview, Main.overview.connect('hidden', update)],
@@ -98,7 +100,15 @@ export class PanelHint {
         // fixes the hint. get_allocation_box() runs the pending relayout first.
         const alloc = panel.get_allocation_box();
         const [w, h] = [alloc.get_width(), alloc.get_height()];
-        const [x, y] = panel.get_transformed_position();
+        // Not get_transformed_position(): that is in stage coordinates, but the
+        // border lives in uiGroup next to panelBox. At login the shell scales
+        // uiGroup to 0.75 around the screen centre and eases it back, so a
+        // stage position read then is pulled towards the centre and, applied
+        // inside uiGroup, leaves the hint below and right of the bar once the
+        // scale returns to 1. The bar's position within panelBox plus
+        // panelBox's own position is unaffected by uiGroup's transform.
+        const x = box.x + box.translation_x + alloc.x1;
+        const y = box.y + box.translation_y + alloc.y1;
         const rect = { x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) };
         border.set_geometry(rect, rect);
         border.show();
