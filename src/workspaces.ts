@@ -39,6 +39,16 @@ export class Workspaces {
     /** Window focused before a workspace key summoned an app on another monitor */
     private summoned_from: Meta.Window | null = null;
 
+    /**
+     * Windows pinned to every workspace here, because mutter didn't. Mutter
+     * makes a window on a non-primary monitor sticky by itself, but after a
+     * monitor is hot-plugged it can keep treating the old primary as primary
+     * (Meta.Window.is_on_primary_monitor() stays true on the laptop panel while
+     * get_primary_monitor() names the external one). A rule-placed window there
+     * then stays on one workspace and vanishes when the primary switches.
+     */
+    private pinned: Set<Meta.Window> = new Set();
+
     constructor(ext: Ext) {
         this.ext = ext;
         this.load_rules();
@@ -107,7 +117,12 @@ export class Workspaces {
             meta.move_to_monitor(monitor);
         }
 
-        if (monitor !== null && this.off_workspaces(monitor)) return true;
+        if (monitor !== null && this.off_workspaces(monitor)) {
+            this.pin(meta);
+            return true;
+        }
+
+        this.unpin(meta);
 
         const workspace = Math.min(rule.workspace, global.workspace_manager.get_n_workspaces() - 1);
         if (!meta.is_on_all_workspaces() && meta.get_workspace()?.index() !== workspace) {
@@ -115,6 +130,23 @@ export class Workspaces {
         }
 
         return true;
+    }
+
+    /** Keeps a window on every workspace while it sits outside them */
+    private pin(meta: Meta.Window) {
+        if (meta.is_on_all_workspaces()) return;
+        meta.stick();
+        this.pinned.add(meta);
+    }
+
+    /** Drops a pin added here, once the window is back among the workspaces */
+    private unpin(meta: Meta.Window) {
+        if (this.pinned.delete(meta)) meta.unstick();
+    }
+
+    /** A pinned window that lands on the primary monitor rejoins the workspaces */
+    on_window_entered_monitor(meta: Meta.Window, monitor: number) {
+        if (this.pinned.has(meta) && !this.off_workspaces(monitor)) this.unpin(meta);
     }
 
     /** Re-applies every rule to every window */
@@ -198,6 +230,7 @@ export class Workspaces {
     /** Forgets a window that is going away */
     on_window_destroyed(meta: Meta.Window) {
         if (this.summoned_from === meta) this.summoned_from = null;
+        this.pinned.delete(meta);
     }
 
     /**

@@ -216,6 +216,8 @@ declare namespace Meta {
         focus(timestamp: number): void;
         located_on_workspace(workspace: Workspace): boolean;
         move_to_monitor(monitor: number): void;
+        stick(): void;
+        unstick(): void;
         make_above(): void;
         move_frame(user_op: boolean, x: number, y: number): void;
         move_resize_frame(user_op: boolean, x: number, y: number, w: number, h: number): boolean;

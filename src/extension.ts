@@ -1661,6 +1661,10 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.register({ tag: 3, window });
         });
 
+        this.connect(display, 'window-entered-monitor', (_display, monitor: number, win: Meta.Window) => {
+            this.workspace_rules.on_window_entered_monitor(win, monitor);
+        });
+
         this.connect(display, 'grab-op-begin', (_display, win, op) => {
             this.on_grab_start(win, op);
         });
