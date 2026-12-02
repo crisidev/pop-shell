@@ -178,33 +178,33 @@ export class Pointer {
     }
 
     /** Moves the pointer onto `win` if the rules allow it; for explicit activations */
-    follow(win: Meta.Window, previous: Meta.Window | null = this.focused) {
-        if (!this.may_warp(win)) return;
+    follow(win: Meta.Window, previous: Meta.Window | null = this.focused, deliberate: boolean = false) {
+        if (!this.may_warp(win, deliberate)) return;
         this.save_position(previous, win);
-        this.when_settled(() => {
-            if (this.may_warp(win)) this.warp_onto(win);
+        this.when_settled(win, () => {
+            if (this.may_warp(win, deliberate)) this.warp_onto(win);
         });
     }
 
     /** Moves the pointer onto `win` unconditionally (setting permitting), e.g. after swapping tiles */
     place_on(win: Meta.Window) {
         if (!this.ext.settings.mouse_cursor_follows_active_window()) return;
-        this.when_settled(() => {
+        this.when_settled(win, () => {
             if (win.get_compositor_private()) this.warp_onto(win);
         });
     }
 
     /**
-     * Runs `fn` once no window is still on its way to where pop-shell moved
-     * it, and a frame showing them in place has been painted; a newer call
-     * replaces it.
+     * Runs `fn` once a warp onto `win` is sure to land on it (see
+     * landing_unsure), and a frame showing the windows in place has been
+     * painted; a newer call replaces it.
      *
      * The painted frame matters: mutter finds the window under the pointer
      * from the last painted frame, so a warp right after a move hands sloppy
      * focus to whatever window used to be at that spot, and following that
      * focus warps the pointer back, again and again until a frame is drawn.
      */
-    private when_settled(fn: () => void) {
+    private when_settled(win: Meta.Window, fn: () => void) {
         this.cancel_settle();
 
         const start = GLib.get_monotonic_time();
@@ -216,13 +216,13 @@ export class Pointer {
             global.stage.queue_redraw();
         };
 
-        if (!this.ext.windows_settling()) {
+        if (!this.landing_unsure(win)) {
             after_paint();
             return;
         }
 
         this.settle = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_POLL_MS, () => {
-            if (this.ext.windows_settling() && GLib.get_monotonic_time() - start < SETTLE_MAX_MS * 1000) {
+            if (this.landing_unsure(win) && GLib.get_monotonic_time() - start < SETTLE_MAX_MS * 1000) {
                 return GLib.SOURCE_CONTINUE;
             }
             this.settle = null;
@@ -238,13 +238,18 @@ export class Pointer {
         this.paint_signal = null;
     }
 
-    private may_warp(win: Meta.Window): boolean {
+    /**
+     * `deliberate` for focus pop-shell moved on purpose (focus and workspace
+     * keys), rather than focus mutter handed out.
+     */
+    private may_warp(win: Meta.Window, deliberate: boolean = false): boolean {
         if (!this.ext.settings.mouse_cursor_follows_active_window()) return false;
 
         // Windows on every workspace (an app parked on a secondary monitor)
-        // take focus when a workspace has nothing else: don't chase them.
-        // Summoning one moves the pointer explicitly (place_on).
-        if (win.is_on_all_workspaces()) return false;
+        // take focus when a workspace has nothing else: don't chase them,
+        // unless focus was moved there on purpose (such as focus-right onto
+        // the other monitor). Summoning one moves the pointer explicitly (place_on).
+        if (win.is_on_all_workspaces() && !deliberate) return false;
 
         if (Main.overview.visible || Main.modalCount > 0) return false;
         if (global.display.get_focus_window() !== win || !win.get_compositor_private()) return false;
@@ -280,12 +285,17 @@ export class Pointer {
     }
 
     private warp_onto(win: Meta.Window) {
+        const point = this.destination(win);
+        warp(point.x, point.y);
+    }
+
+    /** Where a warp onto `win` puts the pointer, in the window's place once it gets there */
+    private destination(win: Meta.Window): Point {
         const frame = this.rect_of(win);
 
         const last = this.ext.settings.mouse_cursor_warp_to_last_position() ? this.positions.get(win) : undefined;
         if (last && last.x < frame.width && last.y < frame.height) {
-            warp(frame.x + last.x, frame.y + last.y);
-            return;
+            return { x: frame.x + last.x, y: frame.y + last.y };
         }
 
         const key = Object.keys(focus.FocusPosition)[this.ext.settings.mouse_cursor_focus_location()];
@@ -297,16 +307,30 @@ export class Pointer {
 
         switch (location) {
             case focus.FocusPosition.TopRight:
-                return warp(right, top);
+                return { x: right, y: top };
             case focus.FocusPosition.BottomLeft:
-                return warp(left, bottom);
+                return { x: left, y: bottom };
             case focus.FocusPosition.BottomRight:
-                return warp(right, bottom);
+                return { x: right, y: bottom };
             case focus.FocusPosition.Center:
-                return warp(frame.x + frame.width / 2, frame.y + frame.height / 2);
+                return { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
             default:
-                return warp(left, top);
+                return { x: left, y: top };
         }
+    }
+
+    /**
+     * True while a warp onto `win` could land on another window: `win`
+     * doesn't cover the spot yet, or a window pop-shell is still moving
+     * (a neighbor that hasn't shrunk yet) does. Only moves matter: waiting
+     * for every moving window held up warps whenever some client ended a
+     * pixel off its place.
+     */
+    private landing_unsure(win: Meta.Window): boolean {
+        const point = this.destination(win);
+        const moving = this.ext.get_window(win)?.settling() ?? false;
+        if (moving && !inside(win.get_frame_rect(), point.x, point.y)) return true;
+        return this.ext.moving_window_at(win.get_monitor(), point, win);
     }
 
     /**

@@ -52,6 +52,18 @@ const wom = global.workspace_manager;
 /** Pause between migrating each tiling tree to its monitor after a monitor change */
 const MIGRATION_STEP_MS = 100;
 
+/** How long after a monitor migration to apply workspace rules again */
+const RECONCILE_DELAY_MS = 1000;
+
+/** How long after that to look for windows left in the wrong tree */
+const REBALANCE_SETTLE_MS = 500;
+
+/** How long a monitor change holds retiling, unless a migration follows */
+const MONITOR_CHANGE_HOLD_MS = 5000;
+
+/** The longest a pending monitor migration holds retiling */
+const MIGRATION_HOLD_MS = 15000;
+
 const Movement = movement.Movement;
 
 import GLib from 'gi://GLib';
@@ -115,6 +127,12 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Set when the display configuration has been triggered for execution */
     displays_updating: SignalID | null = null;
+
+    /** Until when (monotonic microseconds) a monitor change owns window placement; see hold_retiling */
+    retile_hold_until: number = 0;
+
+    /** Pending run of reconcile_tiles for windows skipped during a hold */
+    reconcile_source: SignalID | null = null;
 
 
     /** Connector name (such as HDMI-A-1) of each monitor index, to follow monitors when indices change */
@@ -368,9 +386,15 @@ export class Ext extends Ecs.System<ExtEvent> {
         return display.get_current_monitor();
     }
 
+    /**
+     * Windows on the active workspace, including those on every workspace.
+     * Mutter's list for a workspace also has windows elsewhere that demand
+     * attention, such as apps that opened unfocused at login: picking one
+     * would switch workspace.
+     */
     active_window_list(): Array<Window.ShellWindow> {
         let workspace = wom.get_active_workspace();
-        return this.tab_list(Meta.TabList.NORMAL_ALL, workspace);
+        return this.tab_list(Meta.TabList.NORMAL_ALL, workspace).filter((win) => win.meta.located_on_workspace(workspace));
     }
 
     active_workspace(): number {
@@ -708,9 +732,22 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     /** True while a window pop-shell moved has yet to reach its new place */
-    windows_settling(): boolean {
+    /**
+     * True if a visible window on `monitor` other than `except`, still on its
+     * way to where pop-shell moved it, covers `point`
+     */
+    moving_window_at(monitor: number, point: { x: number; y: number }, except: Meta.Window): boolean {
         for (const win of this.windows.values()) {
-            if (win.settling()) return true;
+            if (win.meta === except || win.meta.minimized) continue;
+            if (win.meta.get_monitor() !== monitor || !win.same_workspace()) continue;
+
+            const frame = win.meta.get_frame_rect();
+            const covers =
+                point.x >= frame.x &&
+                point.x < frame.x + frame.width &&
+                point.y >= frame.y &&
+                point.y < frame.y + frame.height;
+            if (covers && win.settling()) return true;
         }
         return false;
     }
@@ -1307,10 +1344,8 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Handle workspace change events */
     on_workspace_changed(win: Window.ShellWindow) {
-        // A monitor migration placed this window: mutter moves it on its way.
-        const pending = win.workspace_pending();
-        if (pending !== null) {
-            if (win.meta.get_workspace()?.index() === pending) win.clear_pending_workspace();
+        if (this.retiling_held()) {
+            this.schedule_reconcile();
             return;
         }
 
@@ -1566,7 +1601,14 @@ export class Ext extends Ecs.System<ExtEvent> {
             });
         }
 
+        // Mutter's signal comes before the shell's, and before pop-shell handles
+        // the window moves mutter makes for the new monitors: hold retiling now.
+        this.connect(global.backend.get_monitor_manager(), 'monitors-changed', () => {
+            this.hold_retiling(MONITOR_CHANGE_HOLD_MS);
+        });
+
         this.connect(layoutManager, 'monitors-changed', () => {
+            this.hold_retiling(MONITOR_CHANGE_HOLD_MS);
             this.register(Events.global(GlobalEvent.MonitorsChanged));
         });
 
@@ -1683,9 +1725,10 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         this.connect(display, 'window-entered-monitor', (_display, monitor: number, win: Meta.Window) => {
             this.workspace_rules.on_window_entered_monitor(win, monitor);
-            // After mutter has picked the window's workspace for the new monitor
-            const window = this.get_window(win);
-            if (window && window.workspace_pending() !== null) this.register_fn(() => window.settle_workspace());
+            // Mutter has already picked the window's workspace for the new monitor
+            // when it emits this. Settling now, before pop-shell handles the
+            // workspace change mutter made, means that change is never acted on.
+            this.get_window(win)?.settle_workspace();
         });
 
         this.connect(display, 'grab-op-begin', (_display, win, op) => {
@@ -1917,6 +1960,13 @@ export class Ext extends Ecs.System<ExtEvent> {
         // Ignore the update if there are no monitors to assign to
         if (layoutManager.monitors.length === 0) return;
 
+        // Work areas change as soon as a monitor goes, before the shell's list
+        // of monitors follows: wait for its monitors-changed, which calls again.
+        if (layoutManager.monitors.length !== global.display.get_n_monitors()) {
+            log.log(`monitors changing: waiting for the shell (${layoutManager.monitors.length} of ${global.display.get_n_monitors()})`);
+            return;
+        }
+
         const primary_display = global.display.get_primary_monitor();
 
         const primary_display_ready = (ext: Ext): boolean => {
@@ -2010,6 +2060,14 @@ export class Ext extends Ecs.System<ExtEvent> {
                     claimed.add(key(new_monitor, new_workspace));
 
                     const moved = new_monitor !== fork.monitor;
+                    const titles = [...forest.iter(fork.entity, node.NodeKind.WINDOW)]
+                        .map((n) => (n.inner.kind === 2 ? this.windows.get(n.inner.entity)?.title() : null))
+                        .filter((t) => t)
+                        .map((t) => `"${(t as string).slice(0, 30)}"`);
+                    log.log(
+                        `migrating tree ${fork.monitor}:${fork.workspace} -> ${new_monitor}:${new_workspace}` +
+                            `${find_workspace ? ' (free workspace)' : ''}: ${titles.join(', ')}`,
+                    );
                     fork.migrate(this, forest, area, new_monitor, new_workspace);
                     // A tree on another monitor starts from even splits; one that stays keeps its own.
                     if (moved) fork.set_ratio(fork.length() / 2);
@@ -2018,8 +2076,19 @@ export class Ext extends Ecs.System<ExtEvent> {
                 },
                 () => {
                     update_tiling();
-                    // Then put apps where their rules want them on the new monitor layout
-                    this.workspace_rules.rebalance(false);
+                    // Once the moves have landed, hand placement back and put apps
+                    // where their rules want them on the new monitor layout: a rule
+                    // checked sooner sees a window still on its old monitor. Then
+                    // catch any window left in another workspace's tree.
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, RECONCILE_DELAY_MS, () => {
+                        this.release_retiling();
+                        this.workspace_rules.rebalance(false);
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, REBALANCE_SETTLE_MS, () => {
+                            this.reconcile_tiles();
+                            return GLib.SOURCE_REMOVE;
+                        });
+                        return GLib.SOURCE_REMOVE;
+                    });
                 },
             );
         };
@@ -2129,6 +2198,16 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.workareas_update = null;
         }
 
+        const describe = (connectors: Map<number, string>, primary: number) =>
+            [...connectors].map(([i, c]) => `${i}:${c}${i === primary ? '*' : ''}`).join(' ') || 'none';
+        log.log(
+            `monitors changed: ${describe(old_connectors, old_primary)} -> ${describe(new_connectors, primary_display)}` +
+                `${primary_moved ? ', primary moved' : ''}${vanished ? ', one went away' : ''}; migrating in 2 s`,
+        );
+
+        // The migration places every tree: hold retiling until it's done.
+        this.hold_retiling(MIGRATION_HOLD_MS);
+
         // Delay actions in case of temporary connection loss
         this.displays_updating = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
             (() => {
@@ -2186,6 +2265,89 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.displays_updating = null;
             return false;
         });
+    }
+
+    /**
+     * Keeps on_workspace_changed from retiling windows for `ms`.
+     *
+     * While monitors change, mutter moves windows by itself: those on a
+     * monitor that stops being primary go on every workspace, and monitors
+     * are renumbered. Retiling on those moves rebuilds trees under the new
+     * monitor numbers before the migration runs, and the migration, which
+     * maps the old numbers, then leaves them where they are. So the
+     * migration places everything, and windows skipped meanwhile are
+     * reconciled once the hold ends. It expires on its own, in case no
+     * migration follows.
+     */
+    hold_retiling(ms: number) {
+        this.retile_hold_until = Math.max(this.retile_hold_until, GLib.get_monotonic_time() + ms * 1000);
+    }
+
+    release_retiling() {
+        this.retile_hold_until = 0;
+    }
+
+    retiling_held(): boolean {
+        return GLib.get_monotonic_time() < this.retile_hold_until;
+    }
+
+    /** Runs reconcile_tiles once the retiling hold has ended */
+    schedule_reconcile() {
+        if (this.reconcile_source !== null) return;
+
+        const wait = () => Math.max(100, Math.ceil((this.retile_hold_until - GLib.get_monotonic_time()) / 1000) + 100);
+        const fire = () => {
+            if (this.retiling_held()) {
+                this.reconcile_source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, wait(), fire);
+                return GLib.SOURCE_REMOVE;
+            }
+
+            this.reconcile_source = null;
+            this.reconcile_tiles();
+            return GLib.SOURCE_REMOVE;
+        };
+
+        this.reconcile_source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, wait(), fire);
+    }
+
+    /**
+     * Retiles windows that sit in the tree of another workspace or monitor
+     * than they are on, which leaves a hole there. Monitor changes move many
+     * windows at once, and workspace rules move some again, so one can slip
+     * through.
+     */
+    reconcile_tiles() {
+        const tiler = this.auto_tiler;
+        if (!tiler) return;
+
+        for (const win of this.windows.values()) {
+            if (!win.actor_exists() || win.meta.minimized) continue;
+
+            // A window on a monitor outside the workspaces is on all of them:
+            // only its monitor counts. Elsewhere, one on all workspaces was put
+            // there on purpose, and has no single tree.
+            const id = this.workspace_id(win);
+            const off_workspaces = this.should_ignore_workspace(id[0]);
+            if (win.meta.is_on_all_workspaces() && !off_workspaces) continue;
+
+            let entity = tiler.attached.get(win.entity);
+            if (!entity) continue;
+
+            // Only toplevels are sure to be up to date
+            for (let parent = tiler.forest.parents.get(entity); parent; parent = tiler.forest.parents.get(parent)) {
+                entity = parent;
+            }
+            const toplevel = tiler.forest.forks.get(entity);
+            if (!toplevel) continue;
+
+            if (toplevel.monitor === id[0] && (off_workspaces || toplevel.workspace === id[1])) continue;
+
+            log.log(`retiling "${win.title()}": in the tree of ${toplevel.monitor}:${toplevel.workspace}, on ${id[0]}:${id[1]}`);
+            win.ignore_detach = true;
+            this.monitors.insert(win.entity, id);
+            tiler.detach_window(this, win.entity);
+            tiler.attach_to_workspace(this, win, id);
+        }
     }
 
     update_scale() {
@@ -2402,6 +2564,10 @@ export default class PopShellExtension extends Extension {
             ext.exit_modes();
             ext.animator.finish_all();
             ext.refusals.cancel_all();
+            if (ext.reconcile_source !== null) {
+                GLib.source_remove(ext.reconcile_source);
+                ext.reconcile_source = null;
+            }
             ext.panel_hint.disable();
             ext.destroy_all_borders();
             ext.release_float_above();

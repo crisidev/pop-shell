@@ -183,6 +183,17 @@ export class Workspaces {
         if (this.summon(index)) return;
 
         let target = index;
+
+        // Focus is on a window outside the workspaces, such as one on another
+        // monitor that a workspace key summoned: the key of the current
+        // workspace brings focus back to it, rather than going back and forth.
+        const focused = global.display.get_focus_window();
+        if (target === this.current && focused && this.off_workspaces(focused.get_monitor())) {
+            this.summoned_from = null;
+            this.ext.workspace_target(target)?.activate(true);
+            return;
+        }
+
         if (target === this.current && this.ext.settings.workspace_back_and_forth() && this.previous !== null) {
             target = this.previous;
         }

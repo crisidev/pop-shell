@@ -132,7 +132,8 @@ The workspaces follow the primary monitor (**fork**). When another monitor becom
 external one plugged into a laptop, the old primary's windows move to it two seconds later, tiled and
 floating, each to the workspace it was on. Windows coming from a monitor outside the workspaces take free
 workspaces. Workspace rules are then applied again, so for example a rule for `'secondary'` sends its app
-back to the laptop panel.
+back to the laptop panel. A second after that, any window left in the tiling tree of another workspace than its own is
+retiled where it is, and named in the journal (`pop-shell: retiling …`).
 
 ## Pointer and focus
 
