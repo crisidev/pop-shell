@@ -118,7 +118,10 @@ export class Workspaces {
         }
 
         if (monitor !== null && this.off_workspaces(monitor)) {
-            this.pin(meta);
+            // A window that isn't there yet (mutter places new windows after
+            // this) is pinned once it arrives, in on_window_entered_monitor:
+            // pinned now, it would be on every workspace wherever it opens.
+            if (meta.get_monitor() === monitor) this.pin(meta);
             return true;
         }
 
@@ -144,9 +147,18 @@ export class Workspaces {
         if (this.pinned.delete(meta)) meta.unstick();
     }
 
-    /** A pinned window that lands on the primary monitor rejoins the workspaces */
+    /**
+     * A pinned window that lands on the primary monitor rejoins the workspaces,
+     * and one whose rule puts it on a monitor outside them is pinned there.
+     */
     on_window_entered_monitor(meta: Meta.Window, monitor: number) {
-        if (this.pinned.has(meta) && !this.off_workspaces(monitor)) this.unpin(meta);
+        if (!this.off_workspaces(monitor)) {
+            if (this.pinned.has(meta)) this.unpin(meta);
+            return;
+        }
+
+        const rule = this.rule_for(meta);
+        if (rule && this.rule_monitor(rule) === monitor) this.pin(meta);
     }
 
     /** Re-applies every rule to every window */

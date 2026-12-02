@@ -298,20 +298,10 @@ export class AutoTiler {
             float_except = ext.conf.window_shall_float(wm_class, wm_title);
         }
 
-        // When the window leaves the tree it is restored to prev_rect: make that
-        // its floating size and position instead of whatever it had before tiling.
-        const float_restore = () => {
-            focused.prev_rect = focused.float_rect(focused.prev_rect ?? focused.meta.get_frame_rect());
-        };
-
         if (float_except) {
             if (ext.contains_tag(focused.entity, Tags.ForceTile)) {
                 ext.delete_tag(focused.entity, Tags.ForceTile);
-                const fork_entity = this.attached.get(focused.entity);
-                if (fork_entity) {
-                    float_restore();
-                    this.detach_window(ext, focused.entity);
-                }
+                this.release_window(ext, focused);
             } else {
                 ext.add_tag(focused.entity, Tags.ForceTile);
                 this.auto_tile(ext, focused, false);
@@ -319,14 +309,11 @@ export class AutoTiler {
         } else {
             if (ext.contains_tag(focused.entity, Tags.Floating)) {
                 ext.delete_tag(focused.entity, Tags.Floating);
+                // Tiled on purpose: don't float it again for refusing its tile.
+                focused.keep_tiled = true;
                 this.auto_tile(ext, focused, false);
             } else {
-                const fork_entity = this.attached.get(focused.entity);
-                if (fork_entity) {
-                    float_restore();
-                    this.detach_window(ext, focused.entity);
-                    ext.add_tag(focused.entity, Tags.Floating);
-                }
+                this.float_window(ext, focused);
             }
         }
 
@@ -334,6 +321,23 @@ export class AutoTiler {
             focused.sync_float_above();
             focused.activate(true);
         });
+    }
+
+    /**
+     * Takes a tiled window out of the tree. It returns to prev_rect: make that
+     * its floating size and position instead of whatever it had before tiling.
+     */
+    release_window(ext: Ext, win: ShellWindow): boolean {
+        if (!this.attached.get(win.entity)) return false;
+
+        win.prev_rect = win.float_rect(win.prev_rect ?? win.meta.get_frame_rect());
+        this.detach_window(ext, win.entity);
+        return true;
+    }
+
+    /** Takes a tiled window out of the tree and keeps it floating */
+    float_window(ext: Ext, win: ShellWindow) {
+        if (this.release_window(ext, win)) ext.add_tag(win.entity, Tags.Floating);
     }
 
     toggle_orientation(ext: Ext, window: ShellWindow) {

@@ -86,9 +86,22 @@ measured between borders, so `gap-inner` and `gap-outer` are the space you see.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `float-rules` **fork** | `a(ss)` | `[]` | Windows that float instead of tiling, as `(class, title)` regular expressions, case-insensitive, matched against the WM class and the title; `''` matches anything. Checked before the built-in ones. Find a window's class with Looking Glass (`Alt`+`F2`, `lg`, Windows) |
-| `float-above` **fork** | `b` | `true` | Floating windows stay above tiles. With sloppy focus, a float keeps focus when only the pointer moves onto a tile. Clicking another window sends floats back to normal stacking until one is focused again; keyboard focus changes move focus but leave floats on top |
+| `float-above` **fork** | `b` | `true` | Floating windows stay above tiles. With sloppy focus, a float keeps focus when only the pointer moves onto a tile on its monitor. Clicking another window sends floats back to normal stacking until one is focused again; keyboard focus changes move focus but leave floats on top |
 | `float-center` **fork** | `b` | `true` | New floating windows, and windows toggled to floating, open centered on their monitor |
 | `float-min-size` **fork** | `u` | `50` | Minimum size of floating windows, 0–100 % of the work area. 0 disables it |
+
+Windows that won't take the size of their tile float on their own (**fork**):
+
+- Fixed-size windows (minimum size = maximum size), such as Chrome's "is sharing your screen" bar, float as they
+  open, before they are tiled.
+- A window more than 10% short of its tile's width or height, once it has kept still for 250 ms (but no
+  sooner than 600 ms after being tiled, or a second if it doesn't resize at all), is moved there once more, and
+  floats if it falls short again. Slack's huddle window does this: it keeps the aspect ratio of its video grid,
+  so it shrinks back after every resize. The second try spares windows that were only slow, or still catching
+  up with a move to another monitor.
+
+The journal names these windows (`pop-shell: floating …`), so they can get a float rule. Windows forced to tile
+past a float rule, or toggled back to tiling with `toggle-floating`, stay tiled.
 
 ## Workspaces and monitors
 
@@ -114,6 +127,12 @@ Workspace rules, in detail:
 
 Monitors are tracked by connector: when monitors are renumbered (docking, hotplug) their tiling trees
 stay with them, and windows of a monitor that went away move to the primary one.
+
+The workspaces follow the primary monitor (**fork**). When another monitor becomes primary, such as an
+external one plugged into a laptop, the old primary's windows move to it two seconds later, tiled and
+floating, each to the workspace it was on. Windows coming from a monitor outside the workspaces take free
+workspaces. Workspace rules are then applied again, so for example a rule for `'secondary'` sends its app
+back to the laptop panel.
 
 ## Pointer and focus
 

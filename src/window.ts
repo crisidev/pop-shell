@@ -16,6 +16,9 @@ import Shell from 'gi://Shell';
 /** How long a window may take to reach the rectangle pop-shell moved it to */
 const TARGET_TIMEOUT_US = 1_000_000;
 
+/** How long a window migrating to another monitor may take to get there */
+const PENDING_WORKSPACE_US = 10_000_000;
+
 
 export var window_tracker = Shell.WindowTracker.get_default();
 
@@ -44,6 +47,19 @@ export class ShellWindow {
 
     // True while a tiling animation moves a clone of this window
     animating: boolean = false;
+
+    // Times in a row this window failed to take the size of its tile
+    tile_refusals: number = 0;
+
+    // True once the user tiled this window back after it floated, so it isn't floated for refusing its tile
+    keep_tiled: boolean = false;
+
+    /**
+     * Workspace a monitor migration is sending this window to, until it gets
+     * there or the deadline passes. See `send_to_workspace`.
+     */
+    private pending_workspace: number | null = null;
+    private pending_until: number = 0;
 
     /**
      * The clone a tiling animation moves in this window's place, and the
@@ -195,6 +211,15 @@ export class ShellWindow {
 
     is_transient(): boolean {
         return this.meta.get_transient_for() !== null;
+    }
+
+    /**
+     * True if the client fixed its size (minimum size = maximum size), such
+     * as Chrome's "is sharing your screen" bar: it can't fill a tile.
+     * Mutter also reports maximized and fullscreen windows as not resizable.
+     */
+    fixed_size(): boolean {
+        return !this.meta.is_fullscreen() && !this.is_maximized() && !this.meta.allows_resize();
     }
 
     move(ext: Ext, rect: Rectangular, on_complete?: () => void) {
@@ -541,6 +566,50 @@ export class ShellWindow {
             width: Math.round(clone.width - m.width),
             height: Math.round(clone.height - m.height),
         };
+    }
+
+    /**
+     * Puts the window on `workspace` as it moves to `monitor`.
+     *
+     * Mutter decides the workspace of a window changing monitor itself: one
+     * entering the primary by a user move (as tiling moves are) goes to the
+     * active workspace, and one on a monitor outside the workspaces is on all
+     * of them and ignores workspace changes. So a window bound for another
+     * monitor is put on its workspace again once it has entered it
+     * (`settle_workspace`), and pop-shell doesn't retile it after mutter's
+     * moves on the way (`Ext.on_workspace_changed`).
+     */
+    send_to_workspace(workspace: number, monitor: number) {
+        this.pending_workspace = null;
+        if (this.meta.get_monitor() !== monitor) {
+            this.pending_workspace = workspace;
+            this.pending_until = GLib.get_monotonic_time() + PENDING_WORKSPACE_US;
+        }
+
+        this.meta.change_workspace_by_index(workspace, true);
+    }
+
+    /** The workspace a monitor migration is still sending this window to, if any */
+    workspace_pending(): number | null {
+        if (this.pending_workspace !== null && GLib.get_monotonic_time() > this.pending_until) {
+            this.pending_workspace = null;
+        }
+        return this.pending_workspace;
+    }
+
+    /** Called once the window is on its workspace */
+    clear_pending_workspace() {
+        this.pending_workspace = null;
+    }
+
+    /** After the window entered a monitor: moves it to its pending workspace, once it is among the workspaces */
+    settle_workspace() {
+        const workspace = this.workspace_pending();
+        if (workspace === null || this.meta.is_on_all_workspaces()) return;
+
+        if (this.meta.get_workspace()?.index() !== workspace) {
+            this.meta.change_workspace_by_index(workspace, false);
+        }
     }
 
     /** Records that pop-shell is moving this window to `rect` */

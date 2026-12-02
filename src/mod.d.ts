@@ -209,6 +209,7 @@ declare namespace Meta {
         get_work_area_current_monitor(): Rectangular;
         get_work_area_for_monitor(monitor: number): null | Rectangular;
         get_workspace(): Workspace;
+        allows_resize(): boolean;
         is_above(): boolean;
         is_fullscreen(): boolean;
         is_on_all_workspaces(): boolean;

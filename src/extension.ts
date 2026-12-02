@@ -22,6 +22,7 @@ import { BorderStyle, GlowStyle } from './border.js';
 import { Workspaces } from './workspaces.js';
 import { Pointer } from './pointer.js';
 import { TileAnimator } from './animation.js';
+import { RefusalWatch } from './refusal.js';
 import { PanelHint } from './panel_hint.js';
 import { NotificationDestroyedReason } from 'resource:///org/gnome/shell/ui/messageTray.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -47,6 +48,9 @@ export interface BorderStyles {
 const display = global.display;
 const wim = global.window_manager;
 const wom = global.workspace_manager;
+
+/** Pause between migrating each tiling tree to its monitor after a monitor change */
+const MIGRATION_STEP_MS = 100;
 
 const Movement = movement.Movement;
 
@@ -127,6 +131,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Eases tiled windows into place */
     animator: TileAnimator = new TileAnimator(this);
+
+    /** Floats tiles that keep refusing the size of their tile */
+    refusals: RefusalWatch = new RefusalWatch(this);
 
     /** Pointer follows focus, and the slow-mouse focus fix */
     pointer: Pointer = new Pointer(this);
@@ -279,6 +286,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
                     actor.remove_all_transitions();
                     this.animator.move(window, actor, movement);
+                    this.refusals.moved(window, movement);
 
                     this.monitors.insert(window.entity, [win.meta.get_monitor(), win.workspace_id()]);
 
@@ -614,6 +622,7 @@ export class Ext extends Ecs.System<ExtEvent> {
         if (!window) return;
 
         window.destroying = true;
+        this.refusals.cancel(window);
 
         // Disconnect all signals on this window
         this.window_signals.take_with(win, (signals) => {
@@ -736,7 +745,8 @@ export class Ext extends Ecs.System<ExtEvent> {
     /**
      * True if focus moving from `previous` to `next` should be undone: a
      * float on top keeps focus while the pointer merely leaves it for a
-     * tile (sloppy focus); clicks and keyboard focus changes go through.
+     * tile on the same monitor (sloppy focus); clicks and keyboard focus
+     * changes go through.
      */
     float_keeps_focus(previous: Meta.Window | null, next: Window.ShellWindow): boolean {
         if (!previous || previous === next.meta || !this.settings.float_above()) return false;
@@ -747,6 +757,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         // Another float, or a window the pointer isn't on, got focus some other way.
         if (next.made_above || next.is_floating_toplevel()) return false;
+
+        // Only a tile the float sits over: the pointer going to another monitor means to leave it.
+        if (next.meta.get_monitor() !== previous.get_monitor()) return false;
 
         const [x, y] = global.get_pointer();
         return next.rect().contains(new Rect.Rectangle([x, y, 1, 1]));
@@ -1294,6 +1307,13 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Handle workspace change events */
     on_workspace_changed(win: Window.ShellWindow) {
+        // A monitor migration placed this window: mutter moves it on its way.
+        const pending = win.workspace_pending();
+        if (pending !== null) {
+            if (win.meta.get_workspace()?.index() === pending) win.clear_pending_workspace();
+            return;
+        }
+
         if (this.auto_tiler && !this.contains_tag(win.entity, Tags.Floating)) {
             const id = this.workspace_id(win);
             const prev_id = this.monitors.get(win.entity);
@@ -1663,6 +1683,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         this.connect(display, 'window-entered-monitor', (_display, monitor: number, win: Meta.Window) => {
             this.workspace_rules.on_window_entered_monitor(win, monitor);
+            // After mutter has picked the window's workspace for the new monitor
+            const window = this.get_window(win);
+            if (window && window.workspace_pending() !== null) this.register_fn(() => window.settle_workspace());
         });
 
         this.connect(display, 'grab-op-begin', (_display, win, op) => {
@@ -1956,35 +1979,48 @@ export class Ext extends Ecs.System<ExtEvent> {
             }
         };
 
+        /** A tree, the monitor it goes to, that monitor's work area, and whether it needs a free workspace there */
         type Migration = [Fork, number, Rectangle, boolean];
 
         let migrations: Array<Migration> = new Array();
 
-        const apply_migrations = (assigned_monitors: Set<number>) => {
-            if (!migrations) return;
+        const apply_migrations = () => {
+            if (migrations.length === 0) return;
+
+            // Trees keeping their workspace claim it first; the others then take
+            // the free ones, as do trees whose workspace another tree took.
+            migrations.sort((a, b) => Number(a[3]) - Number(b[3]));
+
+            const claimed = new Set<string>();
+            const key = (monitor: number, workspace: number) => `${monitor}:${workspace}`;
+            const free_workspace = (monitor: number): number => {
+                for (let ws = 0; ws < wom.get_n_workspaces(); ws += 1) {
+                    if (!claimed.has(key(monitor, ws))) return ws;
+                }
+                return this.find_unused_workspace(monitor)[0];
+            };
 
             new exec.OnceExecutor<Migration, Migration[]>(migrations).start(
-                500,
-                ([fork, new_monitor, workspace, find_workspace]) => {
-                    let new_workspace;
-
-                    if (find_workspace) {
-                        if (assigned_monitors.has(new_monitor)) {
-                            [new_workspace] = this.find_unused_workspace(new_monitor);
-                        } else {
-                            assigned_monitors.add(new_monitor);
-                            new_workspace = 0;
-                        }
-                    } else {
-                        new_workspace = fork.workspace;
+                MIGRATION_STEP_MS,
+                ([fork, new_monitor, area, find_workspace]) => {
+                    let new_workspace = fork.workspace;
+                    if (find_workspace || claimed.has(key(new_monitor, new_workspace))) {
+                        new_workspace = free_workspace(new_monitor);
                     }
+                    claimed.add(key(new_monitor, new_workspace));
 
-                    fork.migrate(this, forest, workspace, new_monitor, new_workspace);
-                    fork.set_ratio(fork.length() / 2);
+                    const moved = new_monitor !== fork.monitor;
+                    fork.migrate(this, forest, area, new_monitor, new_workspace);
+                    // A tree on another monitor starts from even splits; one that stays keeps its own.
+                    if (moved) fork.set_ratio(fork.length() / 2);
 
                     return true;
                 },
-                () => update_tiling(),
+                () => {
+                    update_tiling();
+                    // Then put apps where their rules want them on the new monitor layout
+                    this.workspace_rules.rebalance(false);
+                },
             );
         };
 
@@ -2014,6 +2050,16 @@ export class Ext extends Ecs.System<ExtEvent> {
             return index_of.get(connector) ?? primary_display;
         };
 
+        // The workspaces live on the primary monitor: when another monitor
+        // becomes primary (such as an external one plugged into a laptop), the
+        // old primary's windows go with them instead of staying behind, where
+        // they would pile up on every workspace.
+        const old_primary_connector = old_connectors.get(old_primary);
+        const primary_moved =
+            old_primary_connector !== undefined && new_connectors.get(primary_display) !== old_primary_connector;
+        const migrate_to = (old: number): number | undefined =>
+            primary_moved && old === old_primary ? primary_display : follow_connector(old);
+
         const changes = new Map<number, number>();
 
         // Records which display's windows were moved to what new display's ID
@@ -2022,7 +2068,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             this.monitors.with(entity, ([mon]) => {
                 const assignment =
-                    follow_connector(mon) ?? (mon === old_primary ? primary_display : w.meta.get_monitor());
+                    migrate_to(mon) ?? (mon === old_primary ? primary_display : w.meta.get_monitor());
                 changes.set(mon, assignment);
             });
         }
@@ -2041,7 +2087,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         const forest = this.auto_tiler.forest;
 
-        if (old_displays.size === updated.size && !vanished) {
+        if (old_displays.size === updated.size && !vanished && !primary_moved) {
             // Same monitors, possibly renumbered: move each tree to its monitor's new index.
             let renumbered = false;
             for (const f of forest.forks.values()) {
@@ -2072,7 +2118,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         this.displays = [primary_display, updated];
 
-        if (utils.map_eq(old_displays, updated)) {
+        if (!primary_moved && utils.map_eq(old_displays, updated)) {
             return;
         }
 
@@ -2088,53 +2134,53 @@ export class Ext extends Ecs.System<ExtEvent> {
             (() => {
                 if (!this.auto_tiler) return;
 
-                const toplevels = new Array();
-                const assigned_monitors = new Set<number>();
-
-                for (const [old_mon, new_mon] of changes) {
-                    if (old_mon === new_mon) assigned_monitors.add(new_mon);
-                }
+                const displays = this.displays[1];
+                const workspaces_only_on_primary = this.settings.workspaces_only_on_primary();
+                const on_workspaces = (monitor: number, primary: number) =>
+                    !workspaces_only_on_primary || monitor === primary;
 
                 for (const f of forest.forks.values()) {
-                    if (f.is_toplevel) {
-                        toplevels.push(f);
+                    if (!f.is_toplevel) continue;
 
-                        let migration: null | [Fork, number, Rectangle, boolean] = null;
+                    let new_monitor = changes.get(f.monitor) ?? migrate_to(f.monitor) ?? f.monitor;
+                    let display = displays.get(new_monitor);
+                    if (!display) {
+                        new_monitor = primary_display;
+                        display = displays.get(new_monitor);
+                    }
+                    if (!display) continue;
 
-                        const displays = this.displays[1];
+                    // Trees keep their workspace, except those coming onto the
+                    // workspaces from a monitor outside them, whose windows were on
+                    // every workspace: they take a free one.
+                    const find_workspace =
+                        !on_workspaces(f.monitor, old_primary) && on_workspaces(new_monitor, primary_display);
 
-                        for (const [old_monitor, new_monitor] of changes) {
-                            const display = displays.get(new_monitor);
+                    mark_for_reassignment(this, f.entity);
+                    // A copy: migrating shrinks the area by the outer gaps.
+                    migrations.push([f, new_monitor, display.ws.clone(), find_workspace]);
+                }
 
-                            if (!display) continue;
+                // Floating windows follow the primary too, to their own workspace.
+                if (primary_moved) {
+                    for (const [entity, win] of this.windows.iter()) {
+                        if (!win.actor_exists() || this.auto_tiler.attached.contains(entity)) continue;
+                        if (!win.is_floating_toplevel() || win.meta.minimized) continue;
 
-                            if (f.monitor === old_monitor) {
-                                f.monitor = new_monitor;
-                                f.workspace = 0;
-                                migration = [f, new_monitor, display.ws, true];
-                            }
-                        }
+                        const stored = this.monitors.get(entity);
+                        if (!stored || stored[0] !== old_primary) continue;
 
-                        if (!migration) {
-                            const display = displays.get(f.monitor);
-                            if (display) {
-                                migration = [f, f.monitor, display.ws, false];
-                            }
-                        }
-
-                        if (migration) {
-                            mark_for_reassignment(this, migration[0].entity);
-                            migrations.push(migration);
-                        }
+                        // Mutter forgets the workspace of a window it put on all of them.
+                        const workspace = win.meta.is_on_all_workspaces()
+                            ? stored[1]
+                            : (win.meta.get_workspace()?.index() ?? stored[1]);
+                        win.send_to_workspace(workspace, primary_display);
+                        win.meta.move_to_monitor(primary_display);
+                        this.monitors.insert(entity, [primary_display, workspace]);
                     }
                 }
 
-                apply_migrations(assigned_monitors);
-
-                // Put apps back where their rules want them on the new monitor layout
-                this.register_fn(() => this.workspace_rules.rebalance(false));
-
-                return;
+                apply_migrations();
             })();
 
             this.displays_updating = null;
@@ -2222,21 +2268,43 @@ export class Ext extends Ecs.System<ExtEvent> {
                 });
             };
 
+            // Again once mutter has placed the window: a monitor move asked
+            // for before then may not take.
+            const place_by_rule = () => {
+                if (!this.init && !win.workspace_rule_pending) this.workspace_rules.apply(meta, true);
+            };
+
+            const float_on_first_frame = () => {
+                // Windows which keep themselves on top (such as launchers) place themselves
+                if (!win.meta.is_above() && !win.is_maximized()) {
+                    win.place_floating();
+                }
+                win.sync_float_above();
+                grab_focus();
+            };
+
             if (this.auto_tiler && !win.meta.minimized && win.is_tilable(this)) {
                 let id = actor.connect('first-frame', () => {
+                    actor.disconnect(id);
+                    place_by_rule();
+
+                    // Size limits arrive with the first frame. A fixed-size window
+                    // can't fill a tile: float it rather than retiling around it.
+                    if (!this.init && win.fixed_size()) {
+                        log.log(`floating fixed-size ${meta.get_wm_class()} "${win.title()}"`);
+                        this.add_tag(entity, Tags.Floating);
+                        float_on_first_frame();
+                        return;
+                    }
+
                     this.auto_tiler?.auto_tile(this, win, this.init);
                     grab_focus();
-                    actor.disconnect(id);
                 });
             } else if (!this.init && win.is_floating_toplevel()) {
                 let id = actor.connect('first-frame', () => {
                     actor.disconnect(id);
-                    // Windows which keep themselves on top (such as launchers) place themselves
-                    if (!win.meta.is_above() && !win.is_maximized()) {
-                        win.place_floating();
-                    }
-                    win.sync_float_above();
-                    grab_focus();
+                    place_by_rule();
+                    float_on_first_frame();
                 });
             } else {
                 win.sync_float_above();
@@ -2333,6 +2401,7 @@ export default class PopShellExtension extends Extension {
             ext.signals_remove();
             ext.exit_modes();
             ext.animator.finish_all();
+            ext.refusals.cancel_all();
             ext.panel_hint.disable();
             ext.destroy_all_borders();
             ext.release_float_above();

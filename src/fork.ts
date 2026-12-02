@@ -193,7 +193,7 @@ export class Fork {
                         if (window) {
                             ext.size_signals_block(window);
                             window.reassignment = false;
-                            window.meta.change_workspace_by_index(workspace, true);
+                            window.send_to_workspace(workspace, monitor);
                             ext.monitors.insert(window.entity, [monitor, workspace]);
                             blocked.push(window);
                         }
