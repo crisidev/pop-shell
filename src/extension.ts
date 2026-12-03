@@ -763,6 +763,12 @@ export class Ext extends Ecs.System<ExtEvent> {
         });
     }
 
+    /** Rebuilds every window's glow widget (see `Border.renew_glow`) */
+    renew_glows() {
+        for (const win of this.windows.values()) win.border?.renew_glow();
+        this.schedule_border_update();
+    }
+
     update_borders() {
         this.pointer.invalidate_hover();
         const focus = this.focus_window();
@@ -1610,6 +1616,7 @@ export class Ext extends Ecs.System<ExtEvent> {
         this.connect(layoutManager, 'monitors-changed', () => {
             this.hold_retiling(MONITOR_CHANGE_HOLD_MS);
             this.register(Events.global(GlobalEvent.MonitorsChanged));
+            this.renew_glows();
         });
 
         this.connect(sessionMode, 'updated', () => {
@@ -2085,6 +2092,9 @@ export class Ext extends Ecs.System<ExtEvent> {
                         this.workspace_rules.rebalance(false);
                         GLib.timeout_add(GLib.PRIORITY_DEFAULT, REBALANCE_SETTLE_MS, () => {
                             this.reconcile_tiles();
+                            // The windows have moved to their new monitors: rebuild
+                            // the glows there too, not only at the monitor change.
+                            this.renew_glows();
                             return GLib.SOURCE_REMOVE;
                         });
                         return GLib.SOURCE_REMOVE;

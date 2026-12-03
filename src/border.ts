@@ -200,9 +200,13 @@ export class Border {
     /**
      * Soft glow around the window, stacked by its owner right below the
      * window actor (and not parented by the border). Shows steadily or
-     * flashes once (focus changes).
+     * flashes once (focus changes). Replaced by `renew_glow`.
      */
-    readonly glow: St.Widget = new St.Widget({ reactive: false, visible: false });
+    private _glow: St.Widget = new St.Widget({ reactive: false, visible: false });
+
+    get glow(): St.Widget {
+        return this._glow;
+    }
 
     private glow_mode: GlowMode = 'off';
 
@@ -255,6 +259,31 @@ export class Border {
         if (!outer) return;
         this.glow.set_position(outer.x - spread, outer.y - spread);
         this.glow.set_size(outer.width + 2 * spread, outer.height + 2 * spread);
+    }
+
+    /**
+     * Swaps the glow for a new, hidden widget in the same stacking slot; the
+     * next `set_glow` or `flash` styles and shows it. After a monitor change,
+     * St sometimes paints the old one stretched across the window as a cloudy
+     * halo that shows through translucent windows, until it is rebuilt (as
+     * unlocking does, by re-enabling the extension).
+     */
+    renew_glow() {
+        const old = this._glow;
+        const fresh = new St.Widget({ reactive: false, visible: false });
+        const parent = old.get_parent();
+        if (parent) {
+            parent.insert_child_above(fresh, old);
+            parent.set_child_below_sibling(fresh, old);
+        }
+        this._glow = fresh;
+
+        old.remove_all_transitions();
+        old.destroy();
+
+        this.glow_mode = 'off';
+        this.glow_settle = null;
+        this.glow_style = null;
     }
 
     /**
