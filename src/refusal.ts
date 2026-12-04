@@ -51,7 +51,8 @@ function short(have: number, want: number): boolean {
  *
  * A window still well short of its tile once it has kept still for a moment
  * (at least 600 ms after the move, or a second if it doesn't resize at all)
- * is moved there once more, and floats if it falls short again. Fixed-size
+ * is moved there once more, and floats if it resizes and falls short again
+ * (one that never answers stays tiled, see `check`). Fixed-size
  * windows float as they open, before they are tiled (see
  * `Ext.on_window_create`).
  *
@@ -154,6 +155,16 @@ export class RefusalWatch {
         }
 
         win.tile_refusals = 0;
+
+        // A client that never answered isn't refusing, only not drawing: Chrome
+        // and Electron apps commit no new size while they are hidden, asleep
+        // after a resume, or busy, and catch up later. Refusing clients resize
+        // and shrink back (Slack's huddle); fixed-size ones say so.
+        if (!watch.responded && !win.fixed_size()) {
+            log.log(`leaving ${win.meta.get_wm_class()} "${win.title()}" tiled: it did not answer its tile`);
+            return;
+        }
+
         log.log(
             `floating ${win.meta.get_wm_class()} "${win.title()}": it keeps ${frame.width}x${frame.height} ` +
                 `in a ${rect.width}x${rect.height} tile (${watch.responded ? 'resized' : 'did not resize'})`,
