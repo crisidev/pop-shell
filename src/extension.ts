@@ -463,6 +463,18 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.register(Events.window_event(win, WindowEvent.Workspace));
         });
 
+        // Float rules are checked when a window maps, but browsers name a
+        // window after its page only once that loads: an extension's popup
+        // (Firefox's "Extension: (Name) …") is tiled by then. Float a tiled
+        // window as soon as a title change makes a rule match it.
+        this.connect_meta(win, 'notify::title', () => {
+            const tiler = this.auto_tiler;
+            if (!tiler || !tiler.attached.contains(win.entity) || win.is_tilable(this)) return;
+
+            tiler.release_window(this, win);
+            this.register_fn(() => win.sync_float_above());
+        });
+
         this.size_signals.insert(win.entity, [
             this.connect_size_signal(win, 'size-changed', size_event),
 
