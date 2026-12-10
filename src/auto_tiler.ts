@@ -444,7 +444,7 @@ export function cursor_placement(area: Rectangular, cursor: Rectangular): MoveBy
 }
 
 /** The work area of a monitor, inside the outer gap */
-function outer_area(ext: Ext, monitor: number): Rectangle {
+export function outer_area(ext: Ext, monitor: number): Rectangle {
     const rect = ext.monitor_work_area(monitor);
     rect.x += ext.gap_outer;
     rect.y += ext.gap_outer;

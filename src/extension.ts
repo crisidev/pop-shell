@@ -64,6 +64,15 @@ const MONITOR_CHANGE_HOLD_MS = 5000;
 /** The longest a pending monitor migration holds retiling */
 const MIGRATION_HOLD_MS = 15000;
 
+/**
+ * How long work areas must keep still before trees are retiled to them.
+ * Top bar extensions that rebuild their buttons on a workspace or focus
+ * switch shrink the bar for a moment, which moves its strut: retiling on
+ * every change resizes each window to the short-lived area and back, a
+ * visible blip on clients that redraw slowly (Electron).
+ */
+const WORKAREAS_SETTLE_MS = 300;
+
 const Movement = movement.Movement;
 
 import GLib from 'gi://GLib';
@@ -208,6 +217,9 @@ export class Ext extends Ecs.System<ExtEvent> {
     was_locked: boolean = false;
 
     private workareas_update: null | SignalID = null;
+
+    /** Pending retile after work areas change; see WORKAREAS_SETTLE_MS */
+    private workareas_settle: null | SignalID = null;
 
     /** Record of misc. global objects and their attached signals */
     private signals: Map<GObject.Object, Array<SignalID>> = new Map();
@@ -1531,9 +1543,7 @@ export class Ext extends Ecs.System<ExtEvent> {
             });
         }
 
-        this.connect(display, 'workareas-changed', () => {
-            this.update_display_configuration(true);
-        });
+        this.connect(display, 'workareas-changed', () => this.on_workareas_changed());
 
         this.connect(wim, 'size-change', (_, actor, event, _before, _after) => {
             if (this.auto_tiler) {
@@ -1966,6 +1976,31 @@ export class Ext extends Ecs.System<ExtEvent> {
             if (window) this.size_signals_unblock(window);
             this.grab_op = null;
         }
+    }
+
+    cancel_workareas_settle() {
+        if (this.workareas_settle === null) return;
+        GLib.source_remove(this.workareas_settle);
+        this.workareas_settle = null;
+    }
+
+    /** Retiles to new work areas once they have kept still, if any tree's area changed */
+    on_workareas_changed() {
+        if (this.workareas_settle !== null) GLib.source_remove(this.workareas_settle);
+
+        this.workareas_settle = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WORKAREAS_SETTLE_MS, () => {
+            this.workareas_settle = null;
+
+            // A bar that shrank and grew back leaves every tree where it was.
+            const forks = this.auto_tiler ? [...this.auto_tiler.forest.forks.values()] : [];
+            const changed = forks.some((f) => {
+                if (!f.is_toplevel || f.monitor >= global.display.get_n_monitors()) return false;
+                return !f.area.eq(auto_tiler.outer_area(this, f.monitor));
+            });
+            if (forks.length === 0 || changed) this.update_display_configuration(true);
+
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     update_display_configuration(workareas_only: boolean) {
@@ -2590,6 +2625,7 @@ export default class PopShellExtension extends Extension {
                 GLib.source_remove(ext.reconcile_source);
                 ext.reconcile_source = null;
             }
+            ext.cancel_workareas_settle();
             ext.panel_hint.disable();
             ext.destroy_all_borders();
             ext.release_float_above();
