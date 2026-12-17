@@ -10,8 +10,23 @@ interface Running {
     clone: Clutter.Actor;
 }
 
-function same(a: Rectangular, b: Rectangular): boolean {
-    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+/**
+ * Edges that move no further than this are not animated. Chromium and
+ * Electron clients run at GNOME's text scaling factor (e.g. 1.3), so they
+ * can't commit every pixel size: given a tile they settle a pixel or two
+ * past it, and every reflow eases a clone shrinking onto the tile only to
+ * reveal the window at its own size again, a visible wobble.
+ */
+const MIN_ANIMATED_PX = 8;
+
+/** True if no edge of `b` is more than `px` pixels from that edge of `a` */
+function near(a: Rectangular, b: Rectangular, px: number): boolean {
+    return (
+        Math.abs(a.x - b.x) <= px &&
+        Math.abs(a.y - b.y) <= px &&
+        Math.abs(a.x + a.width - (b.x + b.width)) <= px &&
+        Math.abs(a.y + a.height - (b.y + b.height)) <= px
+    );
 }
 
 /**
@@ -51,7 +66,7 @@ export class TileAnimator {
             window.same_workspace() &&
             from.width > 0 &&
             from.height > 0 &&
-            !same(frame, rect);
+            !near(frame, rect, MIN_ANIMATED_PX);
 
         window.set_target(rect);
         meta.move_resize_frame(true, rect.x, rect.y, rect.width, rect.height);
